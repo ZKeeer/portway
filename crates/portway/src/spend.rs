@@ -208,7 +208,7 @@ impl Row {
     /// The share the prefix cache served, or `None` when nothing reported one.
     pub fn hit_rate(&self) -> Option<f64> {
         (self.prompt > 0 && self.unreported < self.requests)
-            .then(|| self.cached as f64 / self.prompt as f64)
+            .then_some(self.cached as f64 / self.prompt as f64)
     }
 
     pub fn cost(&self) -> Option<f64> {
