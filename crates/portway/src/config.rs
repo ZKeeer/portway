@@ -110,6 +110,7 @@ pub struct Config {
     pub models: BTreeMap<String, String>,
     pub compression: ForwarderConfig,
     pub timeouts: portway_core::TimeoutConfig,
+    pub pool: portway_core::pool::PoolConfig,
     pub receiver: ReceiverConfig,
     pub prices: Prices,
     #[serde(default, deserialize_with = "crate::aliases::deserialize")]
@@ -125,6 +126,7 @@ impl Default for Config {
             models: BTreeMap::new(),
             compression: ForwarderConfig::default(),
             timeouts: Default::default(),
+            pool: Default::default(),
             receiver: ReceiverConfig::default(),
             prices: Prices::new(),
             model_aliases: Default::default(),
@@ -198,6 +200,7 @@ impl Config {
             config.compression.validate()?;
             config.timeouts.validate()?;
             config.timeouts.validate_routes(std::iter::empty())?;
+            config.pool.validate()?;
             config.receiver.validate()?;
             config.validate_prices()?;
         } else {
@@ -248,6 +251,7 @@ impl Config {
     pub fn validate(&self, mode: Mode) -> Result<(), String> {
         self.compression.validate()?;
         self.timeouts.validate()?;
+        self.pool.validate()?;
         self.timeouts.validate_routes(
             self.upstream
                 .iter()
@@ -277,6 +281,7 @@ impl Config {
     pub fn router(&self, mode: Mode) -> Result<Arc<Router>, String> {
         let mut compression = self.compression.clone();
         compression.timeouts = self.timeouts.clone();
+        compression.pool = self.pool.clone();
         if mode == Mode::Receive {
             compression.origin_compression = self.receiver.origin_compression.clone();
             compression.record_tcp_stats = true;
@@ -747,5 +752,64 @@ mod tests {
         let config = Config::load(&args).unwrap();
         assert_eq!(config.receiver.max_body_bytes, 67_108_864);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn compression_tuning_and_pool_toml_options_load() {
+        let text = r#"
+upstream = "https://api.example.com"
+
+[compression]
+level = 3
+ring_max_entries = 2048
+ring_max_mib = 256
+ring_ttl_seconds = 3600
+lru_touch = true
+seed_large_first_turn = true
+
+[pool]
+max_idle = 32
+idle_timeout_seconds = 600
+"#;
+        let config: Config = toml::from_str(text).unwrap();
+        config.validate(Mode::Forward).unwrap();
+        assert_eq!(config.compression.ring_max_entries, Some(2048));
+        assert_eq!(config.compression.ring_max_mib, Some(256));
+        assert_eq!(config.compression.ring_ttl_seconds, Some(3600));
+        assert!(config.compression.lru_touch);
+        assert!(config.compression.seed_large_first_turn);
+        assert_eq!(config.pool.max_idle, 32);
+        assert_eq!(config.pool.idle_timeout_seconds, 600);
+
+        // Config::router bridges top-level [pool] into ForwarderConfig for Router.
+        let router = config.router(Mode::Forward).unwrap();
+        assert_eq!(router.config().pool.max_idle, 32);
+        assert_eq!(router.config().pool.idle_timeout_seconds, 600);
+        assert_eq!(router.config().ring_max_entries, Some(2048));
+    }
+
+    #[test]
+    fn enterprise_example_configs_load_and_validate() {
+        let forward: Config =
+            toml::from_str(include_str!("../../../examples/enterprise-forward.toml")).unwrap();
+        forward.validate(Mode::Forward).unwrap();
+        let router = forward.router(Mode::Forward).unwrap();
+        assert_eq!(router.config().pool.max_idle, 128);
+        assert_eq!(router.config().pool.idle_timeout_seconds, 600);
+        assert_eq!(router.config().level, 3);
+        assert!(router.config().lru_touch);
+        assert!(router.config().seed_large_first_turn);
+        assert_eq!(router.config().ring_max_mib, Some(8192));
+        assert_eq!(router.config().ring_ttl_seconds, Some(86400));
+
+        let receive: Config =
+            toml::from_str(include_str!("../../../examples/enterprise-receive.toml")).unwrap();
+        receive.validate(Mode::Receive).unwrap();
+        assert_eq!(receive.receiver.dictionary_bytes, 17_179_869_184);
+        assert_eq!(receive.receiver.dictionary_ttl_seconds, 86400);
+        assert!(
+            receive.receiver.dictionary_bytes
+                >= forward.compression.ring_max_mib.unwrap() * (1 << 20)
+        );
     }
 }

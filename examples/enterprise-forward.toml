@@ -1,0 +1,33 @@
+# Tuned sender configuration for high-concurrency deployments with large
+# request bodies and a paired Portway receiver.
+# Run: portway --config examples/enterprise-forward.toml --data-dir ./sender-data
+# Copy and replace the upstream URL with your receiver gateway URL. Against an
+# ordinary upstream without a receiver, Portway falls back to zstd/gzip only.
+
+# In single-upstream mode the client's path is appended to this URL. Point it
+# at the receiving gateway, not at this sender's own public endpoint.
+upstream = "https://api.example.com"
+host = "127.0.0.1"
+port = 8787
+
+# Warm idle HTTP/1.1 upstream connections per origin. Stored on pool instances
+# and applied on reload.
+[pool]
+max_idle = 128
+idle_timeout_seconds = 600          # 10 minutes idle lifetime
+
+[compression]
+coding = "auto"
+dict = "auto"
+# Level 3 uses a faster match strategy; DCZ dictionary frames are already tiny.
+level = 3
+min_bytes = 1024
+max_body_bytes = 67108864           # 64MiB collected request limit
+
+# Sender dictionary ring sizing. Higher budgets keep more concurrent sessions
+# on DCZ instead of falling back to full-body zstd.
+ring_max_entries = 4096
+ring_max_mib = 8192                 # 8 GiB total confirmed-body budget
+ring_ttl_seconds = 86400            # 24 hours idle expiry with lru_touch enabled
+lru_touch = true                    # LRU eviction and sliding idle TTL
+seed_large_first_turn = true        # Seed dictionaries on bodies >= 2 MiB immediately

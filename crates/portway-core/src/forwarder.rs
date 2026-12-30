@@ -360,14 +360,28 @@ impl Forwarder {
     pub fn from_url(name: &str, url: &str, config: &ForwarderConfig) -> Result<Arc<Self>, String> {
         config.validate()?;
         config.timeouts.validate_routes([name])?;
-        let upstream = Arc::new(Upstream::with_telemetry(
+        let upstream = Arc::new(Upstream::with_pool_limits(
             url,
             None,
             Arc::clone(&config.telemetry),
+            config.pool.max_idle,
+            Duration::from_secs(config.pool.idle_timeout_seconds),
         )?);
         Ok(Arc::new(Self::new(name, upstream, config)))
     }
     pub(crate) fn new(name: &str, upstream: Arc<Upstream>, args: &ForwarderConfig) -> Self {
+        let mut ring_cfg = dict::RingConfig::default();
+        if let Some(n) = args.ring_max_entries {
+            ring_cfg.max_entries = Some(n);
+        }
+        if let Some(mib) = args.ring_max_mib {
+            ring_cfg.max_bytes = mib.saturating_mul(1 << 20);
+        }
+        if let Some(secs) = args.ring_ttl_seconds {
+            ring_cfg.ttl = Some(Duration::from_secs(secs));
+        }
+        ring_cfg.lru_touch = args.lru_touch;
+        ring_cfg.seed_large_first_turn = args.seed_large_first_turn;
         Forwarder {
             origin_auto: args.origin_compression.mode == OriginCompressionMode::Auto,
             record_tcp_stats: args.record_tcp_stats,
@@ -382,7 +396,7 @@ impl Forwarder {
             want: args.coding,
             want_dict: args.dict,
             dict: AtomicBool::new(false),
-            ring: Ring::default(),
+            ring: Ring::new(ring_cfg).expect("validated sender ring config"),
             level: args.level,
             min_bytes: args.min_bytes,
             stats: Arc::default(),

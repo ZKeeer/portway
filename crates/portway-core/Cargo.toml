@@ -81,3 +81,7 @@ required-features = ["forwarder"]
 [[test]]
 name = "transport"
 required-features = ["forwarder"]
+
+[[test]]
+name = "tuning_options"
+required-features = ["forwarder"]

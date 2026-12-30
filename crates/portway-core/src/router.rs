@@ -65,7 +65,10 @@ impl Router {
         }
         let mut routes: Vec<(String, Arc<Forwarder>)> =
             Vec::with_capacity(mounts.len() + models.len());
-        let mut pools = OriginPools::default();
+        let mut pools = OriginPools::with_limits(
+            config.pool.max_idle,
+            std::time::Duration::from_secs(config.pool.idle_timeout_seconds),
+        );
         let mut shared_tls = tls;
         let mut route = |name: &str, url: &str| -> Result<Arc<Forwarder>, String> {
             if name.trim().is_empty() || routes.iter().any(|(taken, _)| taken == name) {
@@ -106,10 +109,12 @@ impl Router {
     ) -> Result<Arc<Self>, String> {
         config.validate()?;
         config.timeouts.validate_routes([SINGLE_ROUTE])?;
-        let upstream = Arc::new(Upstream::with_telemetry(
+        let upstream = Arc::new(Upstream::with_pool_limits(
             url,
             tls,
             Arc::clone(&config.telemetry),
+            config.pool.max_idle,
+            std::time::Duration::from_secs(config.pool.idle_timeout_seconds),
         )?);
         let pools = vec![Arc::clone(upstream.pool())];
         let forwarder = Arc::new(Forwarder::new(SINGLE_ROUTE, upstream, config));
