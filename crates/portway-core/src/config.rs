@@ -112,6 +112,21 @@ pub struct ForwarderConfig {
     pub level: i32,
     pub min_bytes: usize,
     pub max_body_bytes: usize,
+    /// Standalone configuration supplies this from the top-level `[pool]`.
+    #[serde(skip)]
+    pub pool: crate::pool::PoolConfig,
+    /// Sender ring confirmed-base count cap (`None` keeps the ring default).
+    pub ring_max_entries: Option<usize>,
+    /// Sender ring byte budget in MiB (`None` keeps the ring default).
+    pub ring_max_mib: Option<usize>,
+    /// Sender ring idle TTL in seconds (`None` keeps the ring default).
+    pub ring_ttl_seconds: Option<u64>,
+    /// When `true`, bases selected on the sender ring refresh recency and TTL
+    /// (true LRU and sliding idle expiry). Defaults to `false` (FIFO).
+    pub lru_touch: bool,
+    /// When `true`, large bodies seed a dictionary on first sight instead of
+    /// waiting for a second similar request. Defaults to `false`.
+    pub seed_large_first_turn: bool,
     /// Absolute fallback path. Probing always tries Portway capabilities first.
     pub probe_path: Option<String>,
     #[serde(skip)]
@@ -128,6 +143,12 @@ impl Default for ForwarderConfig {
             level: 11,
             min_bytes: 1024,
             max_body_bytes: 256 << 20,
+            pool: Default::default(),
+            ring_max_entries: None,
+            ring_max_mib: None,
+            ring_ttl_seconds: None,
+            lru_touch: false,
+            seed_large_first_turn: false,
             probe_path: None,
             telemetry: Arc::default(),
         }
@@ -139,9 +160,15 @@ impl ForwarderConfig {
         if !(1..=19).contains(&self.level) {
             return Err("compression level must be 1..19".into());
         }
-        if self.max_body_bytes == 0 {
-            return Err("max_body_bytes must be positive".into());
+        if self.max_body_bytes == 0
+            || self.ring_max_entries == Some(0)
+            || self.ring_ttl_seconds == Some(0)
+        {
+            return Err(
+                "max_body_bytes, ring_max_entries and ring_ttl_seconds must be positive".into(),
+            );
         }
+        self.pool.validate()?;
         if let Some(path) = &self.probe_path {
             let uri: http::Uri = path.parse().map_err(|_| "invalid probe_path")?;
             if !path.starts_with('/')
@@ -171,5 +198,48 @@ mod tests {
             )]),
         };
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn forwarder_tuning_options_validate_and_default_off() {
+        let default_cfg = ForwarderConfig::default();
+        assert!(default_cfg.validate().is_ok());
+        assert_eq!(default_cfg.ring_max_entries, None);
+        assert_eq!(default_cfg.ring_max_mib, None);
+        assert_eq!(default_cfg.ring_ttl_seconds, None);
+        assert!(!default_cfg.lru_touch);
+        assert!(!default_cfg.seed_large_first_turn);
+        assert_eq!(default_cfg.pool, crate::pool::PoolConfig::default());
+
+        let tuned = ForwarderConfig {
+            ring_max_entries: Some(4096),
+            ring_max_mib: Some(512),
+            ring_ttl_seconds: Some(3600),
+            lru_touch: true,
+            seed_large_first_turn: true,
+            pool: crate::pool::PoolConfig {
+                max_idle: 64,
+                idle_timeout_seconds: 900,
+            },
+            ..ForwarderConfig::default()
+        };
+        assert!(tuned.validate().is_ok());
+
+        assert!(
+            ForwarderConfig {
+                ring_max_entries: Some(0),
+                ..ForwarderConfig::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            ForwarderConfig {
+                ring_ttl_seconds: Some(0),
+                ..ForwarderConfig::default()
+            }
+            .validate()
+            .is_err()
+        );
     }
 }

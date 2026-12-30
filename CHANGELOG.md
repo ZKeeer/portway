@@ -13,8 +13,18 @@ version may contain breaking changes.
   the upgraded file. See [rollback preparation](docs/operations.md#recording-and-reports).
 - `portway-core` adds `record_tcp_stats` to `ForwarderConfig` and `tcp_stats`
   to `RequestRecord`. Use `false` and `None` respectively in existing struct literals.
+- `portway-core` adds `ring_max_entries`, `ring_max_mib`, `ring_ttl_seconds`,
+  `lru_touch`, `seed_large_first_turn` and `pool` to `ForwarderConfig` (use `None`,
+  `false` and `PoolConfig::default()` in existing struct literals), and adds
+  `lru_touch` and `seed_large_first_turn` (use `false`) to `RingConfig`.
 
 ### Added
+
+- `[compression]` options `ring_max_entries`, `ring_max_mib`, `ring_ttl_seconds`,
+  `lru_touch` and `seed_large_first_turn`, plus top-level `[pool]` options
+  `max_idle` and `idle_timeout_seconds`, tune the sender dictionary cache and
+  warm idle connection pools. Defaults preserve upstream ring eviction, TTL
+  and large-body seeding behavior.
 
 - Linux receivers record TCP retransmissions, sender busy time and time
   limited by the peer's receive window for each measured upload. The

@@ -18,7 +18,11 @@ portway --config ./portway.toml
 Use [forward.toml](../examples/forward.toml) for one destination,
 [upstreams.toml](../examples/upstreams.toml) for vendor APIs mounted under
 their own paths, [models.toml](../examples/models.toml) for a model routing
-table, or [receive.toml](../examples/receive.toml) for a receiver.
+table, or [receive.toml](../examples/receive.toml) for a receiver. For
+high-concurrency, large-context deployments with larger sender caches and
+warm connection pools, start from
+[enterprise-forward.toml](../examples/enterprise-forward.toml) and the paired
+[enterprise-receive.toml](../examples/enterprise-receive.toml).
 
 Remote TUI attach (`--tui --attach URL`) skips local TOML loading and uses the
 remote console's configuration and prices. Its `--data-dir` holds only viewer
@@ -487,6 +491,11 @@ min_bytes = 1024
 | `level` | `11` | 1–19; gzip is capped at 9 |
 | `min_bytes` | `1024` | Smaller request bodies remain unchanged |
 | `max_body_bytes` | `268435456` | Maximum collected request size (256MiB) |
+| `ring_max_entries` | unset (ring default `8`) | Positive sender dictionary-ring entry cap |
+| `ring_max_mib` | unset (ring default `64`) | Sender dictionary-ring byte budget in MiB |
+| `ring_ttl_seconds` | unset (`None`) | Positive sender dictionary-ring TTL in seconds; idle expiry when `lru_touch` is enabled, otherwise fixed maximum age |
+| `lru_touch` | `false` | When `true`, selecting a base on the sender ring refreshes its recency and TTL (true LRU eviction and sliding idle expiry); `false` keeps insertion-order eviction |
+| `seed_large_first_turn` | `false` | When `true`, bodies at or above 2 MiB request dictionary storage on first sight, so the next turn can already use DCZ |
 | `probe_path` | `/health` | Absolute fallback origin path, without query |
 
 `auto` prefers zstd, then gzip, and otherwise sends identity (uncompressed).
@@ -521,13 +530,30 @@ start with identity; a later failed probe retains the last known capabilities.
 
 Capabilities refresh lazily after 60 seconds. Requests do not wait for background
 refresh. Explicit decoder refusals suppress the refused codec for ten minutes.
-The pool holds up to eight idle connections per route, for up to 300 seconds.
+By default the pool holds up to eight idle connections per origin, for up to 300
+seconds; configure `[pool]` below to change that.
 
 CLI overrides: `--host`, `--port`, `--upstream`, `--coding`, `--dict`, `--level`,
 `--min-bytes`, `--max-body-bytes`, `--probe-path`.
 
 See [checking compression](operations.md#check-compression) if ordinary requests
 work but compression or dictionary reuse is absent.
+
+## Pool
+
+Optional top-level `[pool]` section for warm upstream HTTP/1.1 idle connections.
+Pools belong to `IdlePool` instances and are rebuilt on `--reload` with new limits.
+
+```toml
+[pool]
+max_idle = 8
+idle_timeout_seconds = 300
+```
+
+| `[pool]` setting | Default | Meaning |
+| --- | --- | --- |
+| `max_idle` | `8` | Maximum warm idle connections retained per upstream origin (positive) |
+| `idle_timeout_seconds` | `300` | Seconds an idle pooled connection is kept before expiry (positive) |
 
 ## Receiving
 
@@ -552,12 +578,12 @@ contacted.
 | `max_body_bytes` | `268435456` (256MiB), for encoded and decoded bodies |
 | `max_window_bytes` | `134217728` (128MiB) |
 
-Every stored turn is a whole conversation, and a sender only ever names its own
-last eight confirmed bodies per route, so a context's older bodies are evicted
-first: `dictionaries_per_scope` keeps its newest sixteen, and `dictionary_bytes`
-bounds the total across contexts, least recently used first. Raise the budget
-for a receiver shared by many credentials, or the count when one credential
-fronts several routes.
+Every stored turn is a whole conversation, and by default a sender only names its
+own last eight confirmed bodies per route (configurable via `ring_max_entries`), so
+a context's older bodies are evicted first: `dictionaries_per_scope` keeps its
+newest sixteen, and `dictionary_bytes` bounds the total across contexts, least
+recently used first. Raise the budget for a receiver shared by many credentials,
+or the count when one credential fronts several routes.
 
 Dictionary thresholds must be positive and ordered, with the maximum no larger
 than the body limit. The zstd window limit is a power of two between 1KiB and

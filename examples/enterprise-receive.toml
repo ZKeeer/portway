@@ -1,0 +1,21 @@
+# Paired receiver configuration for high-concurrency, large-context senders.
+# Run: portway receive --config examples/enterprise-receive.toml --data-dir ./receiver-data
+# This listener is plaintext HTTP on loopback. Place a TLS/authentication
+# gateway in front of it (see receive.toml and docs/authentication.md), and
+# allow GET /__portway/capabilities without a key for sender discovery.
+
+upstream = "http://127.0.0.1:8000"
+host = "127.0.0.1"
+port = 8788
+
+[receiver]
+# Keep dictionary_bytes at or above the sender's ring_max_mib budget and
+# dictionary_ttl_seconds at or above the sender's ring_ttl_seconds, so the
+# sender does not pick bases that this receiver has already evicted.
+dictionary_bytes = 17179869184      # 16 GiB total memory (>= sender 8 GiB)
+dictionaries_per_scope = 32         # Candidate bodies kept per credential scope
+dictionary_ttl_seconds = 86400      # 24 hours idle lifetime (>= sender TTL)
+min_dictionary_bytes = 32768        # Bodies below 32KiB do not seed dictionaries
+max_dictionary_bytes = 33554432     # 32MiB per dictionary
+max_body_bytes = 67108864           # 64MiB body limit (matches sender max_body_bytes)
+max_window_bytes = 134217728        # 128MiB zstd window limit

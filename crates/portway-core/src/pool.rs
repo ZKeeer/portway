@@ -41,6 +41,32 @@ use crate::clock::PhaseClock;
 /// seconds — the bug this constant exists to prevent.
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 pub const MAX_IDLE: usize = 8;
+
+/// Warm upstream idle connection limits, supplied from the top-level `[pool]`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PoolConfig {
+    pub max_idle: usize,
+    pub idle_timeout_seconds: u64,
+}
+
+impl Default for PoolConfig {
+    fn default() -> Self {
+        Self {
+            max_idle: MAX_IDLE,
+            idle_timeout_seconds: IDLE_TIMEOUT.as_secs(),
+        }
+    }
+}
+
+impl PoolConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.max_idle == 0 || self.idle_timeout_seconds == 0 {
+            return Err("pool max_idle and idle_timeout_seconds must be positive".into());
+        }
+        Ok(())
+    }
+}
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug)]
@@ -161,12 +187,16 @@ fn canonical_host(host: &str) -> String {
 /// Idle HTTP/1.1 connections to one `(scheme, host, port)` origin.
 pub(crate) struct IdlePool {
     idle: Mutex<VecDeque<PooledConn>>,
+    max_idle: usize,
+    idle_timeout: Duration,
 }
 
 impl IdlePool {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(max_idle: usize, idle_timeout: Duration) -> Self {
         IdlePool {
             idle: Mutex::new(VecDeque::new()),
+            max_idle,
+            idle_timeout,
         }
     }
 
@@ -176,7 +206,7 @@ impl IdlePool {
             let mut idle = self.idle.lock().unwrap();
             let mut found = None;
             while let Some(conn) = idle.pop_back() {
-                if conn.idle_since.elapsed() < IDLE_TIMEOUT && !conn.send.is_closed() {
+                if conn.idle_since.elapsed() < self.idle_timeout && !conn.send.is_closed() {
                     found = Some(conn);
                     break;
                 }
@@ -199,14 +229,14 @@ impl IdlePool {
             let mut idle = self.idle.lock().unwrap();
             let mut kept = VecDeque::with_capacity(idle.len());
             while let Some(existing) = idle.pop_front() {
-                if existing.idle_since.elapsed() < IDLE_TIMEOUT && !existing.send.is_closed() {
+                if existing.idle_since.elapsed() < self.idle_timeout && !existing.send.is_closed() {
                     kept.push_back(existing);
                 } else {
                     evicted.push(existing);
                 }
             }
             *idle = kept;
-            if idle.len() >= MAX_IDLE
+            if idle.len() >= self.max_idle
                 && let Some(oldest) = idle.pop_front()
             {
                 evicted.push(oldest);
@@ -222,7 +252,7 @@ impl IdlePool {
             let mut idle = self.idle.lock().unwrap();
             let mut kept = VecDeque::with_capacity(idle.len());
             while let Some(existing) = idle.pop_front() {
-                if existing.idle_since.elapsed() < IDLE_TIMEOUT && !existing.send.is_closed() {
+                if existing.idle_since.elapsed() < self.idle_timeout && !existing.send.is_closed() {
                     kept.push_back(existing);
                 } else {
                     stale.push(existing);
@@ -239,18 +269,34 @@ impl IdlePool {
 /// Shares one [`IdlePool`] per `(scheme, host, port)` origin while building a
 /// router, and hands back the distinct pools so router-wide counts never
 /// double-count shared sockets.
-#[derive(Default)]
 pub(crate) struct OriginPools {
     by_origin: HashMap<OriginKey, Arc<IdlePool>>,
     ordered: Vec<Arc<IdlePool>>,
+    max_idle: usize,
+    idle_timeout: Duration,
+}
+
+impl Default for OriginPools {
+    fn default() -> Self {
+        Self::with_limits(MAX_IDLE, IDLE_TIMEOUT)
+    }
 }
 
 impl OriginPools {
+    pub(crate) fn with_limits(max_idle: usize, idle_timeout: Duration) -> Self {
+        Self {
+            by_origin: HashMap::new(),
+            ordered: Vec::new(),
+            max_idle,
+            idle_timeout,
+        }
+    }
+
     fn get_or_insert(&mut self, key: OriginKey) -> Arc<IdlePool> {
         if let Some(pool) = self.by_origin.get(&key) {
             return Arc::clone(pool);
         }
-        let pool = Arc::new(IdlePool::new());
+        let pool = Arc::new(IdlePool::new(self.max_idle, self.idle_timeout));
         self.ordered.push(Arc::clone(&pool));
         self.by_origin.insert(key, Arc::clone(&pool));
         pool
@@ -351,6 +397,16 @@ impl Upstream {
         tls: Option<Arc<rustls::ClientConfig>>,
         telemetry: Arc<crate::telemetry::Telemetry>,
     ) -> Result<Self, String> {
+        Self::with_pool_limits(base, tls, telemetry, MAX_IDLE, IDLE_TIMEOUT)
+    }
+
+    pub(crate) fn with_pool_limits(
+        base: &str,
+        tls: Option<Arc<rustls::ClientConfig>>,
+        telemetry: Arc<crate::telemetry::Telemetry>,
+        max_idle: usize,
+        idle_timeout: Duration,
+    ) -> Result<Self, String> {
         let parsed = ParsedUpstream::parse(base)?;
         let tls = if parsed.secure {
             Some(tls.unwrap_or_else(crate::server::tls_config))
@@ -361,7 +417,7 @@ impl Upstream {
             parsed,
             tls,
             telemetry,
-            Arc::new(IdlePool::new()),
+            Arc::new(IdlePool::new(max_idle, idle_timeout)),
         ))
     }
 
