@@ -317,6 +317,7 @@ pub struct Forwarder {
     /// The upstream advertised `dcz` and nothing has turned it off since.
     dict: AtomicBool,
     ring: Ring,
+    prepare: dict::PreparePolicy,
     level: i32,
     min_bytes: usize,
     stats: Arc<Stats>,
@@ -370,18 +371,16 @@ impl Forwarder {
         Ok(Arc::new(Self::new(name, upstream, config)))
     }
     pub(crate) fn new(name: &str, upstream: Arc<Upstream>, args: &ForwarderConfig) -> Self {
-        let mut ring_cfg = dict::RingConfig::default();
-        if let Some(n) = args.ring_max_entries {
-            ring_cfg.max_entries = Some(n);
-        }
-        if let Some(mib) = args.ring_max_mib {
-            ring_cfg.max_bytes = mib.saturating_mul(1 << 20);
-        }
-        if let Some(secs) = args.ring_ttl_seconds {
-            ring_cfg.ttl = Some(Duration::from_secs(secs));
-        }
-        ring_cfg.lru_touch = args.lru_touch;
-        ring_cfg.seed_large_first_turn = args.seed_large_first_turn;
+        // The remaining ring limits are what `ForwarderConfig::validate` and
+        // the ring's own defaults already guarantee to be valid.
+        let defaults = dict::RingConfig::default();
+        let ring = dict::RingConfig {
+            max_entries: args.ring_max_entries.or(defaults.max_entries),
+            max_entries_per_scope: args.ring_max_entries_per_scope,
+            max_bytes: args.ring_max_bytes.unwrap_or(defaults.max_bytes),
+            ttl: args.ring_ttl_seconds.map(Duration::from_secs),
+            ..defaults
+        };
         Forwarder {
             origin_auto: args.origin_compression.mode == OriginCompressionMode::Auto,
             record_tcp_stats: args.record_tcp_stats,
@@ -396,7 +395,11 @@ impl Forwarder {
             want: args.coding,
             want_dict: args.dict,
             dict: AtomicBool::new(false),
-            ring: Ring::new(ring_cfg).expect("validated sender ring config"),
+            ring: Ring::new(ring).expect("validated sender ring config"),
+            prepare: dict::PreparePolicy {
+                touch_selected: args.lru_touch,
+                seed_large_first_turn: args.seed_large_first_turn,
+            },
             level: args.level,
             min_bytes: args.min_bytes,
             stats: Arc::default(),
@@ -711,7 +714,7 @@ impl Forwarder {
         scope: &dict::DictionaryScope,
     ) -> std::io::Result<Encoded> {
         if coding == Coding::Zstd && dict {
-            let (base, store) = self.ring.prepare(body, scope);
+            let (base, store) = self.ring.prepare(body, scope, self.prepare);
             if let Some(base) = base {
                 return Ok(Encoded {
                     wire: dict::compress(body, &base, self.level)?.into(),
@@ -1725,6 +1728,40 @@ mod tests {
     }
 
     #[test]
+    fn the_ring_and_its_use_follow_the_configuration() {
+        let stock = forwarder(&ForwarderConfig::default());
+        assert_eq!(stock.ring.config(), &dict::RingConfig::default());
+        assert_eq!(stock.prepare, dict::PreparePolicy::default());
+
+        let tuned = forwarder(&ForwarderConfig {
+            ring_max_entries: Some(4096),
+            ring_max_entries_per_scope: Some(16),
+            ring_max_bytes: Some(1 << 30),
+            ring_ttl_seconds: Some(3600),
+            lru_touch: true,
+            seed_large_first_turn: true,
+            ..ForwarderConfig::default()
+        });
+        assert_eq!(
+            tuned.ring.config(),
+            &dict::RingConfig {
+                max_entries: Some(4096),
+                max_entries_per_scope: Some(16),
+                max_bytes: 1 << 30,
+                ttl: Some(Duration::from_secs(3600)),
+                ..dict::RingConfig::default()
+            }
+        );
+        assert_eq!(
+            tuned.prepare,
+            dict::PreparePolicy {
+                touch_selected: true,
+                seed_large_first_turn: true,
+            }
+        );
+    }
+
+    #[test]
     fn failed_dials_never_inflate_upload_savings() {
         let fwd = forwarder(&ForwarderConfig::default());
         fwd.account_upload(4_096, 0, Coding::Zstd, false);
@@ -1866,7 +1903,7 @@ mod tests {
         let fwd = forwarder(&ForwarderConfig::default());
         let body = Bytes::from_static(b"first request still in flight");
         fwd.apply(&advertised(&["zstd"], true), true);
-        let (_, store) = fwd.ring.prepare(&body, &Default::default());
+        let (_, store) = fwd.ring.prepare(&body, &Default::default(), fwd.prepare);
         let store = store.unwrap();
         let mut response = HeaderMap::new();
         response.insert(dict::STORED_HEADER, dict::hex(&store.hash).parse().unwrap());
@@ -1885,7 +1922,7 @@ mod tests {
         response.insert(dict::STORED_HEADER, HeaderValue::from_static("wrong hash"));
         fwd.apply(&advertised(&["zstd"], true), true);
         for count in 1..=2 {
-            let (_, store) = fwd.ring.prepare(&body, &Default::default());
+            let (_, store) = fwd.ring.prepare(&body, &Default::default(), fwd.prepare);
             fwd.note_stored(&response, store.unwrap(), &body, Default::default());
             assert_eq!(fwd.view().dict_hash_mismatches, count);
             assert_eq!(fwd.coding(), Coding::Zstd);

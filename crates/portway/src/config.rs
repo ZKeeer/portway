@@ -762,7 +762,8 @@ upstream = "https://api.example.com"
 [compression]
 level = 3
 ring_max_entries = 2048
-ring_max_mib = 256
+ring_max_entries_per_scope = 16
+ring_max_bytes = 268435456
 ring_ttl_seconds = 3600
 lru_touch = true
 seed_large_first_turn = true
@@ -774,7 +775,8 @@ idle_timeout_seconds = 600
         let config: Config = toml::from_str(text).unwrap();
         config.validate(Mode::Forward).unwrap();
         assert_eq!(config.compression.ring_max_entries, Some(2048));
-        assert_eq!(config.compression.ring_max_mib, Some(256));
+        assert_eq!(config.compression.ring_max_entries_per_scope, Some(16));
+        assert_eq!(config.compression.ring_max_bytes, Some(256 << 20));
         assert_eq!(config.compression.ring_ttl_seconds, Some(3600));
         assert!(config.compression.lru_touch);
         assert!(config.compression.seed_large_first_turn);
@@ -799,7 +801,7 @@ idle_timeout_seconds = 600
         assert_eq!(router.config().level, 3);
         assert!(router.config().lru_touch);
         assert!(router.config().seed_large_first_turn);
-        assert_eq!(router.config().ring_max_mib, Some(8192));
+        assert_eq!(router.config().ring_max_bytes, Some(8 << 30));
         assert_eq!(router.config().ring_ttl_seconds, Some(86400));
 
         let receive: Config =
@@ -807,9 +809,15 @@ idle_timeout_seconds = 600
         receive.validate(Mode::Receive).unwrap();
         assert_eq!(receive.receiver.dictionary_bytes, 17_179_869_184);
         assert_eq!(receive.receiver.dictionary_ttl_seconds, 86400);
+        // The receiver must hold whatever this sender may still name.
+        assert!(receive.receiver.dictionary_bytes >= forward.compression.ring_max_bytes.unwrap());
         assert!(
-            receive.receiver.dictionary_bytes
-                >= forward.compression.ring_max_mib.unwrap() * (1 << 20)
+            receive.receiver.dictionaries_per_scope
+                >= forward.compression.ring_max_entries_per_scope.unwrap()
+        );
+        assert!(
+            receive.receiver.dictionary_ttl_seconds
+                >= forward.compression.ring_ttl_seconds.unwrap()
         );
     }
 }

@@ -13,19 +13,19 @@ version may contain breaking changes.
   the upgraded file. See [rollback preparation](docs/operations.md#recording-and-reports).
 - `portway-core` adds `record_tcp_stats` to `ForwarderConfig` and `tcp_stats`
   to `RequestRecord`. Use `false` and `None` respectively in existing struct literals.
-- `portway-core` adds `ring_max_entries`, `ring_max_mib`, `ring_ttl_seconds`,
-  `lru_touch`, `seed_large_first_turn` and `pool` to `ForwarderConfig` (use `None`,
-  `false` and `PoolConfig::default()` in existing struct literals), and adds
-  `lru_touch` and `seed_large_first_turn` (use `false`) to `RingConfig`.
+- `portway-core` adds `ring_max_entries`, `ring_max_entries_per_scope`,
+  `ring_max_bytes`, `ring_ttl_seconds`, `lru_touch`, `seed_large_first_turn`
+  and `pool` to `ForwarderConfig`. Use `None`, `false` and
+  `PoolConfig::default()` respectively in existing struct literals.
 
 ### Added
 
-- `[compression]` options `ring_max_entries`, `ring_max_mib`, `ring_ttl_seconds`,
-  `lru_touch` and `seed_large_first_turn`, plus top-level `[pool]` options
-  `max_idle` and `idle_timeout_seconds`, tune the sender dictionary cache and
-  warm idle connection pools. Defaults preserve upstream ring eviction, TTL
-  and large-body seeding behavior.
-
+- `[compression]` options `ring_max_entries`, `ring_max_entries_per_scope`,
+  `ring_max_bytes`, `ring_ttl_seconds`, `lru_touch` and `seed_large_first_turn`
+  size a sender's dictionary history for many concurrent sessions, and the
+  top-level `[pool]` options `max_idle` and `idle_timeout_seconds` size its
+  warm connection pools. Left unset, they change nothing. See
+  [configuration](docs/configuration.md#compression).
 - Linux receivers record TCP retransmissions, sender busy time and time
   limited by the peer's receive window for each measured upload. The
   [receiver report](docs/operations.md#receiver-tcp-uploads) groups totals by

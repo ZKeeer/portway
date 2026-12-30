@@ -9,11 +9,13 @@ host = "127.0.0.1"
 port = 8788
 
 [receiver]
-# Keep dictionary_bytes at or above the sender's ring_max_mib budget and
-# dictionary_ttl_seconds at or above the sender's ring_ttl_seconds, so the
-# sender does not pick bases that this receiver has already evicted.
+# Keep dictionary_bytes at or above the sender's ring_max_bytes (summed over
+# its routes), dictionaries_per_scope at or above its
+# ring_max_entries_per_scope and dictionary_ttl_seconds at or above its
+# ring_ttl_seconds, so the sender does not pick bases that this receiver has
+# already evicted.
 dictionary_bytes = 17179869184      # 16 GiB total memory (>= sender 8 GiB)
-dictionaries_per_scope = 32         # Candidate bodies kept per credential scope
+dictionaries_per_scope = 32         # Bodies kept per credential scope (>= sender 32)
 dictionary_ttl_seconds = 86400      # 24 hours idle lifetime (>= sender TTL)
 min_dictionary_bytes = 32768        # Bodies below 32KiB do not seed dictionaries
 max_dictionary_bytes = 33554432     # 32MiB per dictionary

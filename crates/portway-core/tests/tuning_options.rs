@@ -1,6 +1,6 @@
 //! Socket-level tests for sender tuning options: large-body first-sighting
-//! seeding, sender ring limits and LRU touch, and per-router warm idle pool
-//! limits (including rebuilding a router with changed settings on reload).
+//! seeding, sender ring limits and LRU touch, and warm idle pool limits that
+//! belong to one router rather than to the process.
 
 use bytes::Bytes;
 use http::{Request, Response};
@@ -8,7 +8,9 @@ use http_body_util::{BodyExt, Full};
 use portway_core::pool::PoolConfig;
 use portway_core::{ForwarderConfig, Receiver, ReceiverConfig, Router, relay::OutBody, server};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
+use tokio::sync::Barrier;
 
 struct Chain {
     receiver: Arc<Receiver>,
@@ -25,7 +27,11 @@ impl Drop for Chain {
     }
 }
 
-async fn chain(config: &ForwarderConfig, origin_delay_ms: u64) -> Chain {
+/// A sender, a receiver and an origin on loopback. With `together`, the
+/// origin answers its POSTs only once that many are waiting, so that many
+/// requests are in flight at the same moment whatever the scheduler does.
+async fn chain(config: &ForwarderConfig, together: Option<usize>) -> Chain {
+    let gate = together.map(|requests| Arc::new(Barrier::new(requests)));
     let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin_url = format!("http://{}", origin_listener.local_addr().unwrap());
     let origin_bodies = Arc::new(Mutex::new(Vec::new()));
@@ -35,6 +41,7 @@ async fn chain(config: &ForwarderConfig, origin_delay_ms: u64) -> Chain {
         Arc::default(),
         move |request| {
             let sink = sink.clone();
+            let gate = gate.clone();
             async move {
                 let (parts, body) = request.into_parts();
                 let raw = portway_core::body::collect_raw(body, 64 << 20)
@@ -42,9 +49,9 @@ async fn chain(config: &ForwarderConfig, origin_delay_ms: u64) -> Chain {
                     .unwrap();
                 if parts.method == http::Method::POST {
                     sink.lock().unwrap().push(raw.clone());
-                }
-                if origin_delay_ms > 0 {
-                    tokio::time::sleep(std::time::Duration::from_millis(origin_delay_ms)).await;
+                    if let Some(gate) = gate {
+                        gate.wait().await;
+                    }
                 }
                 Response::builder()
                     .status(200)
@@ -117,7 +124,7 @@ fn hits(receiver: &Receiver) -> u64 {
 }
 
 #[tokio::test]
-async fn seed_large_first_turn_applies_per_router_across_rebuilds() {
+async fn seed_large_first_turn_applies_per_router() {
     // Stock default: first large sighting is not stored, so the second turn is
     // still not a delta hit; the third turn hits.
     let cfg_stock = ForwarderConfig {
@@ -125,7 +132,7 @@ async fn seed_large_first_turn_applies_per_router_across_rebuilds() {
         seed_large_first_turn: false,
         ..ForwarderConfig::default()
     };
-    let stock = chain(&cfg_stock, 0).await;
+    let stock = chain(&cfg_stock, None).await;
     let first = turn_body("");
     assert_eq!(send(&stock.sender, first.clone()).await, first);
     assert_eq!(hits(&stock.receiver), 0);
@@ -164,7 +171,7 @@ async fn seed_large_first_turn_applies_per_router_across_rebuilds() {
         seed_large_first_turn: true,
         ..ForwarderConfig::default()
     };
-    let seeded = chain(&cfg_seed, 0).await;
+    let seeded = chain(&cfg_seed, None).await;
     assert_eq!(send(&seeded.sender, turn_body("")).await, turn_body(""));
     send(
         &seeded.sender,
@@ -175,52 +182,66 @@ async fn seed_large_first_turn_applies_per_router_across_rebuilds() {
     assert_eq!(seeded.receiver.snapshot()["dict_misses"], 0);
 }
 
-#[tokio::test]
-async fn pool_limits_are_instance_scoped_per_router_and_rebuilt_config() {
-    // Wide pool built FIRST: a process-wide global would poison later routers.
-    let cfg_wide = ForwarderConfig {
-        pool: PoolConfig {
-            max_idle: 32,
-            idle_timeout_seconds: 600,
-        },
-        ..ForwarderConfig::default()
-    };
-    let wide = chain(&cfg_wide, 40).await;
-    let stock = chain(&ForwarderConfig::default(), 40).await;
+/// Sixteen requests that the origin holds until all of them have arrived, so
+/// the sender has sixteen connections open at once and returns all of them.
+const BURST: usize = 16;
 
-    async fn burst(router: &Arc<Router>) {
-        let mut set = tokio::task::JoinSet::new();
-        for i in 0..16u8 {
-            let router = router.clone();
-            set.spawn(async move {
-                let body = Bytes::from(format!("payload-{i}-{}", "x".repeat(512)));
-                assert_eq!(send(&router, body.clone()).await, body);
-            });
-        }
-        while let Some(res) = set.join_next().await {
-            res.unwrap();
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+async fn burst(router: &Arc<Router>) {
+    let mut requests = tokio::task::JoinSet::new();
+    for i in 0..BURST {
+        let router = router.clone();
+        requests.spawn(async move {
+            let body = Bytes::from(format!("payload-{i}-{}", "x".repeat(512)));
+            assert_eq!(send(&router, body.clone()).await, body);
+        });
     }
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while let Some(request) = requests.join_next().await {
+            request.unwrap();
+        }
+    })
+    .await
+    .expect("the origin releases a full burst");
+}
+
+/// A connection returns to its pool just after its response ends, so wait for
+/// the count rather than for a fixed time.
+async fn idle_conns(router: &Router, expected: usize) -> usize {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let idle = router.idle_conns();
+        if idle == expected || Instant::now() >= deadline {
+            return idle;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test]
+async fn pool_limits_belong_to_one_router() {
+    // The wide pool is built first: a process-wide limit would leak into the
+    // routers built after it.
+    let wide = chain(
+        &ForwarderConfig {
+            pool: PoolConfig {
+                max_idle: 32,
+                idle_timeout_seconds: 600,
+            },
+            ..ForwarderConfig::default()
+        },
+        Some(BURST),
+    )
+    .await;
+    let stock = chain(&ForwarderConfig::default(), Some(BURST)).await;
 
     burst(&wide.sender).await;
     burst(&stock.sender).await;
-    assert!(
-        wide.sender.idle_conns() >= 12,
-        "wide pool keeps >8 warm connections: {}",
-        wide.sender.idle_conns()
-    );
-    assert!(
-        stock.sender.idle_conns() <= 8,
-        "default pool keeps <=8 warm connections: {}",
-        stock.sender.idle_conns()
-    );
+    assert_eq!(idle_conns(&wide.sender, BURST).await, BURST);
+    assert_eq!(idle_conns(&stock.sender, 8).await, 8);
 
-    // A second router in the same process with default settings built AFTER wide:
-    // proves pool limits live on IdlePool instances, not process-global statics.
-    let stock_after = chain(&ForwarderConfig::default(), 40).await;
-    burst(&stock_after.sender).await;
-    assert!(stock_after.sender.idle_conns() <= 8);
+    let later = chain(&ForwarderConfig::default(), Some(BURST)).await;
+    burst(&later.sender).await;
+    assert_eq!(idle_conns(&later.sender, 8).await, 8);
 }
 
 #[tokio::test]
@@ -230,12 +251,13 @@ async fn ring_limits_and_lru_touch_preserve_exact_round_trips() {
             level: 3,
             min_bytes: 64,
             ring_max_entries: Some(4),
-            ring_max_mib: Some(16),
+            ring_max_entries_per_scope: Some(2),
+            ring_max_bytes: Some(16 << 20),
             ring_ttl_seconds: Some(600),
             lru_touch,
             ..ForwarderConfig::default()
         };
-        let c = chain(&cfg, 0).await;
+        let c = chain(&cfg, None).await;
         for turn in 0..12u32 {
             let extra_turns: String = (0..=turn)
                 .map(|t| {

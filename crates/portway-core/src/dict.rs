@@ -141,17 +141,10 @@ pub struct RingConfig {
     /// Maximum `base.len() + body.len()` eligible for dictionary matching
     /// (at most [`MAX_WINDOW_BYTES`]).
     pub max_window_bytes: usize,
-    /// Maximum age of a confirmed base before it expires (idle age when
-    /// `lru_touch` is set), or `None` for no TTL.
+    /// Maximum age of a confirmed base before it expires, or `None` for no TTL.
     pub ttl: Option<Duration>,
     /// How candidates are scored against incoming bodies.
     pub matching: MatchStrategy,
-    /// When `true`, a base selected by `prepare` moves to MRU position and its
-    /// timestamp refreshes (`ttl` becomes idle-based). Default `false` (FIFO).
-    pub lru_touch: bool,
-    /// When `true`, large bodies seed a dictionary on first sight instead of
-    /// waiting for a second similar request. Default `false`.
-    pub seed_large_first_turn: bool,
 }
 
 impl Default for RingConfig {
@@ -165,8 +158,6 @@ impl Default for RingConfig {
             max_window_bytes: MAX_WINDOW_BYTES,
             ttl: None,
             matching: MatchStrategy::Hybrid,
-            lru_touch: false,
-            seed_large_first_turn: false,
         }
     }
 }
@@ -231,6 +222,21 @@ impl Fingerprint {
             .sum::<usize>();
         (shared >= required).then_some(shared)
     }
+}
+
+/// What a sender does beyond selecting a base when it prepares a request.
+///
+/// These are the forwarder's choices, not the ring's: `pick` and `ranked`
+/// never change the history, so neither belongs in [`RingConfig`].
+#[cfg(any(feature = "forwarder", test))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PreparePolicy {
+    /// Move the selected base behind every other one and restart its TTL, so
+    /// eviction and expiry follow last use rather than confirmation.
+    pub touch_selected: bool,
+    /// Ask for a large body to be stored the first time it is seen, rather
+    /// than once similar content has recurred.
+    pub seed_large_first_turn: bool,
 }
 
 /// Carry the precomputed fingerprint through the receiver acknowledgement.
@@ -602,76 +608,42 @@ impl<S: Clone + Eq> ScopedRing<S> {
         self.forget_scopes_where(|existing| existing == scope);
     }
 
-    /// Single-lock candidate selection. When `config.lru_touch` is set, the selected
-    /// base moves to MRU position and its timestamp refreshes (true LRU eviction and
-    /// sliding idle TTL); otherwise recency and TTL follow original confirmation.
+    /// Select a base for `body` and decide whether to ask for `body` itself
+    /// to be stored. Candidates are copied out under the lock and scored
+    /// without it: scoring reads whole bodies, and every request on the route
+    /// shares this lock.
     #[cfg(any(feature = "forwarder", test))]
-    pub(crate) fn prepare(&self, body: &[u8], scope: &S) -> (Option<Base>, Option<StoreRequest>) {
-        let seed_first_turn = self.config.seed_large_first_turn;
-        let lru_touch = self.config.lru_touch;
+    pub(crate) fn prepare(
+        &self,
+        body: &[u8],
+        scope: &S,
+        policy: PreparePolicy,
+    ) -> (Option<Base>, Option<StoreRequest>) {
         let Some(by_fingerprint) = self.matching_for(body.len()) else {
             return (None, None);
         };
+        // A body below the large threshold is still fingerprinted when it is
+        // big enough to serve a large one later, and that travels with the
+        // store request.
         let fingerprint = match self.config.matching {
             MatchStrategy::Hybrid => Fingerprint::for_matching(body),
             MatchStrategy::Prefix => None,
         };
         let large = fingerprint.as_ref().filter(|_| by_fingerprint);
-        let now = Instant::now();
-        let base = {
-            let mut history = self.lock();
-            if self.config.ttl.is_some() {
-                history.prune_at(now, self.config.ttl);
-            }
-            let mut best_pos: Option<(usize, usize)> = None;
-            for (idx, entry) in history.confirmed.iter().enumerate() {
-                if entry.scope != *scope
-                    || entry.base.body.len().saturating_add(body.len())
-                        > self.config.max_window_bytes
-                {
-                    continue;
-                }
-                let shared = match large {
-                    Some(cur) => match entry.fingerprint.as_deref() {
-                        Some(prev) => match cur.reuse_score(prev) {
-                            Some(s) => s,
-                            None => continue,
-                        },
-                        None => continue,
-                    },
-                    None => common_prefix_len(entry.base.body.as_ref(), body),
-                };
-                if best_pos.is_none_or(|(bs, bi)| shared > bs || (shared == bs && idx > bi)) {
-                    best_pos = Some((shared, idx));
-                }
-            }
-            match best_pos {
-                Some((_, idx)) if lru_touch => {
-                    let mut entry = history
-                        .confirmed
-                        .remove(idx)
-                        .expect("selected index in bounds");
-                    entry.confirmed_at = now;
-                    let base = entry.base.clone();
-                    history.confirmed.push_back(entry);
-                    Some(base)
-                }
-                Some((_, idx)) => history.confirmed.get(idx).map(|e| e.base.clone()),
-                None => None,
-            }
-        };
-        let warm_ok = if seed_first_turn || base.is_some() {
-            true
-        } else if let Some(current) = large {
-            self.observe(scope, current)
-        } else {
-            true
-        };
+        let candidates = self.snapshot_scope(body.len(), scope, Instant::now());
+        let base = best(score(candidates, body, large.map(Arc::as_ref)));
+        if policy.touch_selected
+            && let Some(selected) = &base
+        {
+            self.touch(&selected.hash, scope);
+        }
         let store = self.config.max_bytes > 0
             && body.len() >= self.config.min_base_bytes
             && body.len() <= self.config.max_base_bytes
             && body.len() <= self.config.max_bytes
-            && warm_ok;
+            && large.is_none_or(|current| {
+                base.is_some() || policy.seed_large_first_turn || self.observe(scope, current)
+            });
         (
             base,
             store.then(|| StoreRequest {
@@ -679,6 +651,26 @@ impl<S: Clone + Eq> ScopedRing<S> {
                 fingerprint,
             }),
         )
+    }
+
+    /// Mark `hash` in `scope` as just used: it becomes the last base evicted
+    /// and its TTL starts again. A base evicted since it was selected stays
+    /// gone. The clock is read under the lock, so the queue stays ordered by
+    /// time, which `prune_at` relies on.
+    #[cfg(any(feature = "forwarder", test))]
+    fn touch(&self, hash: &Hash, scope: &S) {
+        let mut history = self.lock();
+        let Some(at) = history
+            .confirmed
+            .iter()
+            .position(|entry| &entry.scope == scope && &entry.base.hash == hash)
+        else {
+            return;
+        };
+        if let Some(mut entry) = history.confirmed.remove(at) {
+            entry.confirmed_at = Instant::now();
+            history.confirmed.push_back(entry);
+        }
     }
 
     #[cfg(any(feature = "forwarder", test))]
@@ -788,8 +780,9 @@ impl Ring {
         &self,
         body: &[u8],
         scope: &DictionaryScope,
+        policy: PreparePolicy,
     ) -> (Option<Base>, Option<StoreRequest>) {
-        self.0.prepare(body, scope)
+        self.0.prepare(body, scope, policy)
     }
 
     pub fn confirm(&self, hash: Hash, body: Bytes) {
@@ -1324,12 +1317,12 @@ mod tests {
         let ring = Ring::default();
         let scope = DictionaryScope::default();
         let image = Bytes::from(noise(LARGE_BODY_BYTES * 3 / 4, 1));
-        let (_, store) = ring.prepare(&image, &scope);
+        let (_, store) = ring.prepare(&image, &scope, PreparePolicy::default());
         let expected = sha256(&image);
         ring.confirm_store(store.unwrap(), image.clone(), scope.clone());
         let mut body = noise(LARGE_BODY_BYTES / 2, 2);
         body.extend_from_slice(&image);
-        let (base, store) = ring.prepare(&body, &scope);
+        let (base, store) = ring.prepare(&body, &scope, PreparePolicy::default());
         assert_eq!(base.unwrap().hash, expected);
         assert!(store.is_some());
     }
@@ -1462,7 +1455,6 @@ mod tests {
             max_window_bytes: MAX_WINDOW_BYTES,
             ttl: Some(Duration::from_secs(600)),
             matching: MatchStrategy::Prefix,
-            ..RingConfig::default()
         })
         .unwrap();
 
@@ -1577,7 +1569,6 @@ mod tests {
             max_window_bytes: MAX_WINDOW_BYTES,
             ttl: None,
             matching: MatchStrategy::Prefix,
-            ..RingConfig::default()
         })
         .unwrap();
 
@@ -1612,114 +1603,100 @@ mod tests {
     }
 
     #[test]
-    fn large_first_turn_config_controls_seed_warmup() {
+    fn a_large_body_is_stored_on_first_sight_only_when_the_policy_asks() {
         let scope = DictionaryScope::new(b"tenant");
-        let body1 = vec![b'a'; LARGE_BODY_BYTES + 1024];
-        let mut body2 = body1.clone();
-        body2.extend_from_slice(b"-next");
+        let first = vec![b'a'; LARGE_BODY_BYTES + 1024];
+        let mut second = first.clone();
+        second.extend_from_slice(b"-next");
+        let ring = || {
+            ScopedRing::<DictionaryScope>::new(RingConfig {
+                max_bytes: 16 << 20,
+                ..RingConfig::default()
+            })
+            .unwrap()
+        };
 
-        // Default config: first large sighting does not ask to store; second does.
-        let stock = ScopedRing::<DictionaryScope>::new(RingConfig {
-            min_base_bytes: 1,
-            max_bytes: 16 << 20,
-            seed_large_first_turn: false,
-            ..RingConfig::default()
-        })
-        .unwrap();
-        let (_, store1) = stock.prepare(&body1, &scope);
-        assert!(store1.is_none());
-        let (_, store2) = stock.prepare(&body2, &scope);
-        assert!(store2.is_some());
+        let waiting = ring();
+        let (_, store) = waiting.prepare(&first, &scope, PreparePolicy::default());
+        assert!(store.is_none());
+        let (_, store) = waiting.prepare(&second, &scope, PreparePolicy::default());
+        assert!(store.is_some());
 
-        // Opt-in config: first large sighting asks to store and next turn selects a base.
-        let opt_in = ScopedRing::<DictionaryScope>::new(RingConfig {
-            min_base_bytes: 1,
-            max_bytes: 16 << 20,
+        let seeding = ring();
+        let policy = PreparePolicy {
             seed_large_first_turn: true,
-            ..RingConfig::default()
-        })
-        .unwrap();
-        let (b1, s1) = opt_in.prepare(&body1, &scope);
-        assert!(b1.is_none() && s1.is_some());
-        opt_in.confirm_store(s1.unwrap(), Bytes::from(body1.clone()), scope.clone());
-        let (b2, _) = opt_in.prepare(&body2, &scope);
-        assert!(b2.is_some());
+            ..PreparePolicy::default()
+        };
+        let (base, store) = seeding.prepare(&first, &scope, policy);
+        assert!(base.is_none());
+        seeding.confirm_store(store.unwrap(), Bytes::from(first.clone()), scope.clone());
+        let (base, _) = seeding.prepare(&second, &scope, policy);
+        assert_eq!(base.unwrap().hash, sha256(&first));
     }
 
     #[test]
-    fn lru_touch_config_moves_selected_base_and_refreshes_ttl_only_when_enabled() {
+    fn touching_the_selected_base_defers_its_eviction_and_restarts_its_ttl() {
         let scope = DictionaryScope::new(b"tenant");
         let a = Bytes::from_static(b"AAAA-conversation-A-history");
         let b = Bytes::from_static(b"BBBB-conversation-B-history");
-        let ring = ScopedRing::<DictionaryScope>::new(RingConfig {
-            min_base_bytes: 1,
-            max_entries: Some(10),
-            max_bytes: 1 << 20,
-            ttl: Some(Duration::from_secs(30)),
-            lru_touch: false,
-            ..RingConfig::default()
-        })
-        .unwrap();
-        ring.confirm(sha256(&a), a.clone(), scope.clone());
-        ring.confirm(sha256(&b), b.clone(), scope.clone());
-        let bytes_before = ring.bytes();
+        let c = Bytes::from_static(b"CCCC-conversation-C-history");
+        let next_a = b"AAAA-conversation-A-history-plus";
+        let ttl = Duration::from_secs(30);
+        let ring = || {
+            let ring = ScopedRing::<DictionaryScope>::new(RingConfig {
+                max_entries: Some(2),
+                ttl: Some(ttl),
+                ..RingConfig::default()
+            })
+            .unwrap();
+            ring.confirm(sha256(&a), a.clone(), scope.clone());
+            ring.confirm(sha256(&b), b.clone(), scope.clone());
+            ring
+        };
+        let order = |ring: &ScopedRing<DictionaryScope>| -> Vec<Hash> {
+            ring.lock()
+                .confirmed
+                .iter()
+                .map(|entry| entry.base.hash)
+                .collect()
+        };
 
-        // Default lru_touch=false: selection leaves confirmation order and timestamps alone.
-        let base_time = Instant::now();
-        {
-            let mut h = ring.lock();
-            for e in h.confirmed.iter_mut() {
-                e.confirmed_at = if e.base.hash == sha256(&a) {
-                    base_time - Duration::from_secs(10)
-                } else {
-                    base_time - Duration::from_secs(5)
-                };
-            }
-        }
-        let query_a = Bytes::from_static(b"AAAA-conversation-A-history-plus");
-        let (picked_fifo, _) = ring.prepare(&query_a, &scope);
-        assert_eq!(picked_fifo.unwrap().hash, sha256(&a));
-        assert_eq!(ring.lock().confirmed.front().unwrap().base.hash, sha256(&a));
+        // Without the policy, selection leaves the queue alone and the next
+        // confirmation evicts the base that was just used.
+        let fifo = ring();
+        let (base, _) = fifo.prepare(next_a, &scope, PreparePolicy::default());
+        assert_eq!(base.unwrap().hash, sha256(&a));
+        assert_eq!(order(&fifo), [sha256(&a), sha256(&b)]);
+        fifo.confirm(sha256(&c), c.clone(), scope.clone());
+        assert_eq!(order(&fifo), [sha256(&b), sha256(&c)]);
 
-        // Enable lru_touch on a second ring with the same state: A moves to MRU and survives prune.
-        let lru_ring = ScopedRing::<DictionaryScope>::new(RingConfig {
-            min_base_bytes: 1,
-            max_entries: Some(10),
-            max_bytes: 1 << 20,
-            ttl: Some(Duration::from_secs(30)),
-            lru_touch: true,
-            ..RingConfig::default()
-        })
-        .unwrap();
-        lru_ring.confirm(sha256(&a), a.clone(), scope.clone());
-        lru_ring.confirm(sha256(&b), b.clone(), scope.clone());
-        {
-            let mut h = lru_ring.lock();
-            for e in h.confirmed.iter_mut() {
-                e.confirmed_at = base_time - Duration::from_secs(20);
-            }
-        }
-        let (picked_lru, _) = lru_ring.prepare(&query_a, &scope);
-        assert_eq!(picked_lru.unwrap().hash, sha256(&a));
-        assert_eq!(lru_ring.bytes(), bytes_before);
-        assert_eq!(
-            lru_ring.lock().confirmed.back().unwrap().base.hash,
-            sha256(&a)
-        );
-        {
-            let mut h = lru_ring.lock();
-            let touched_at = h.confirmed.back().unwrap().confirmed_at;
-            for e in h.confirmed.iter_mut() {
-                if e.base.hash == sha256(&b) {
-                    e.confirmed_at = touched_at - Duration::from_secs(40);
-                }
-            }
-            h.prune_at(touched_at, Some(Duration::from_secs(30)));
-        }
-        assert_eq!(lru_ring.len(), 1);
-        assert_eq!(
-            lru_ring.lock().confirmed.front().unwrap().base.hash,
-            sha256(&a)
-        );
+        let touching = ring();
+        let policy = PreparePolicy {
+            touch_selected: true,
+            ..PreparePolicy::default()
+        };
+        let bytes = touching.bytes();
+        // The clock must move between B's confirmation and A's use.
+        std::thread::sleep(Duration::from_millis(2));
+        let (base, _) = touching.prepare(next_a, &scope, policy);
+        assert_eq!(base.unwrap().hash, sha256(&a));
+        assert_eq!(order(&touching), [sha256(&b), sha256(&a)]);
+        assert_eq!(touching.bytes(), bytes);
+        let b_confirmed_at = touching.lock().confirmed[0].confirmed_at;
+        let touched_at = touching.lock().confirmed[1].confirmed_at;
+        assert!(touched_at > b_confirmed_at);
+
+        // A was confirmed before B, yet outlives it: B expires a TTL after
+        // its confirmation, A a TTL after its last use.
+        assert_eq!(touching.prune_expired_at(b_confirmed_at + ttl), 1);
+        assert_eq!(order(&touching), [sha256(&a)]);
+        assert_eq!(touching.prune_expired_at(touched_at + ttl), 1);
+        assert!(touching.is_empty());
+
+        // A base evicted between selection and the touch is not brought back.
+        let evicted = ring();
+        evicted.forget(&sha256(&a), &scope);
+        evicted.touch(&sha256(&a), &scope);
+        assert_eq!(order(&evicted), [sha256(&b)]);
     }
 }

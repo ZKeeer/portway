@@ -10,8 +10,7 @@ upstream = "https://api.example.com"
 host = "127.0.0.1"
 port = 8787
 
-# Warm idle HTTP/1.1 upstream connections per origin. Stored on pool instances
-# and applied on reload.
+# Warm idle HTTP/1.1 connections kept per upstream origin.
 [pool]
 max_idle = 128
 idle_timeout_seconds = 600          # 10 minutes idle lifetime
@@ -25,9 +24,13 @@ min_bytes = 1024
 max_body_bytes = 67108864           # 64MiB collected request limit
 
 # Sender dictionary ring sizing. Higher budgets keep more concurrent sessions
-# on DCZ instead of falling back to full-body zstd.
+# on DCZ instead of falling back to full-body zstd. Each route has its own
+# ring, so with several mounts or models the memory is this budget per route.
 ring_max_entries = 4096
-ring_max_mib = 8192                 # 8 GiB total confirmed-body budget
+# A receiver keeps dictionaries_per_scope bodies for each credential. A sender
+# that names an older one pays an extra round trip, so stay within that count.
+ring_max_entries_per_scope = 32
+ring_max_bytes = 8589934592         # 8GiB of confirmed bodies
 ring_ttl_seconds = 86400            # 24 hours idle expiry with lru_touch enabled
 lru_touch = true                    # LRU eviction and sliding idle TTL
 seed_large_first_turn = true        # Seed dictionaries on bodies >= 2 MiB immediately

@@ -491,11 +491,12 @@ min_bytes = 1024
 | `level` | `11` | 1–19; gzip is capped at 9 |
 | `min_bytes` | `1024` | Smaller request bodies remain unchanged |
 | `max_body_bytes` | `268435456` | Maximum collected request size (256MiB) |
-| `ring_max_entries` | unset (ring default `8`) | Positive sender dictionary-ring entry cap |
-| `ring_max_mib` | unset (ring default `64`) | Sender dictionary-ring byte budget in MiB |
-| `ring_ttl_seconds` | unset (`None`) | Positive sender dictionary-ring TTL in seconds; idle expiry when `lru_touch` is enabled, otherwise fixed maximum age |
-| `lru_touch` | `false` | When `true`, selecting a base on the sender ring refreshes its recency and TTL (true LRU eviction and sliding idle expiry); `false` keeps insertion-order eviction |
-| `seed_large_first_turn` | `false` | When `true`, bodies at or above 2 MiB request dictionary storage on first sight, so the next turn can already use DCZ |
+| `ring_max_entries` | `8` | Confirmed bodies a sender keeps per route, across all credential contexts |
+| `ring_max_entries_per_scope` | unset | Confirmed bodies a sender keeps per credential context |
+| `ring_max_bytes` | `67108864` | Bytes of confirmed bodies a sender keeps per route (64MiB); `0` keeps none |
+| `ring_ttl_seconds` | unset | Seconds until a confirmed body expires, counted from its confirmation, or from its last use with `lru_touch` |
+| `lru_touch` | `false` | Evict and expire confirmed bodies by last use instead of by confirmation |
+| `seed_large_first_turn` | `false` | Ask the receiver to store a body of 2MiB or more on first sight, instead of once similar content recurs |
 | `probe_path` | `/health` | Absolute fallback origin path, without query |
 
 `auto` prefers zstd, then gzip, and otherwise sends identity (uncompressed).
@@ -533,6 +534,16 @@ refresh. Explicit decoder refusals suppress the refused codec for ten minutes.
 By default the pool holds up to eight idle connections per origin, for up to 300
 seconds; configure `[pool]` below to change that.
 
+The `ring_*` settings size the sender's history of confirmed bodies for many
+concurrent sessions. Every route keeps its own history, so the memory is
+`ring_max_bytes` for each mount or model. A sender that names a body the
+receiver no longer holds pays one extra round trip and then forgets it. To
+avoid that, keep `ring_max_entries_per_scope` at or below the receiver's
+`dictionaries_per_scope`, `ring_ttl_seconds` at or below its
+`dictionary_ttl_seconds`, and the senders' combined `ring_max_bytes` at or
+below its `dictionary_bytes`. A receiver already evicts by last use; `lru_touch`
+makes the sender follow the same order.
+
 CLI overrides: `--host`, `--port`, `--upstream`, `--coding`, `--dict`, `--level`,
 `--min-bytes`, `--max-body-bytes`, `--probe-path`.
 
@@ -541,8 +552,10 @@ work but compression or dictionary reuse is absent.
 
 ## Pool
 
-Optional top-level `[pool]` section for warm upstream HTTP/1.1 idle connections.
-Pools belong to `IdlePool` instances and are rebuilt on `--reload` with new limits.
+The optional top-level `[pool]` table sizes the warm HTTP/1.1 connections kept
+for each upstream origin. Raise `max_idle` when bursts of concurrent requests
+otherwise re-dial after every burst. A reload applies changed limits and
+starts with empty pools.
 
 ```toml
 [pool]
@@ -552,8 +565,8 @@ idle_timeout_seconds = 300
 
 | `[pool]` setting | Default | Meaning |
 | --- | --- | --- |
-| `max_idle` | `8` | Maximum warm idle connections retained per upstream origin (positive) |
-| `idle_timeout_seconds` | `300` | Seconds an idle pooled connection is kept before expiry (positive) |
+| `max_idle` | `8` | Idle connections kept per upstream origin; must be positive |
+| `idle_timeout_seconds` | `300` | Seconds an idle connection is kept; must be positive |
 
 ## Receiving
 
@@ -579,7 +592,7 @@ contacted.
 | `max_window_bytes` | `134217728` (128MiB) |
 
 Every stored turn is a whole conversation, and by default a sender only names its
-own last eight confirmed bodies per route (configurable via `ring_max_entries`), so
+own last eight confirmed bodies per route (see `ring_max_entries`), so
 a context's older bodies are evicted first: `dictionaries_per_scope` keeps its
 newest sixteen, and `dictionary_bytes` bounds the total across contexts, least
 recently used first. Raise the budget for a receiver shared by many credentials,

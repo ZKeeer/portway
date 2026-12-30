@@ -57,10 +57,12 @@ sender is CPU-bound. See [compression settings](configuration.md#compression).
 A dictionary is a previous request body that the receiver confirmed it stored.
 On a cold route, a request below 2 MiB can seed the dictionary on its first
 upload. At 2 MiB and above, the sender waits for similar content to recur
-before asking the receiver to store it. If a conversation starts with a large
-image, the first two related uploads can use plain zstd and the third can use
-DCZ. Sending a different image with the same short prompt keeps using ordinary
-zstd. See the [dictionary selection rules](protocol.md#dictionary-transport).
+before asking the receiver to store it, unless
+[`seed_large_first_turn`](configuration.md#compression) is set. If a
+conversation starts with a large image, the first two related uploads can use
+plain zstd and the third can use DCZ. Sending a different image with the same
+short prompt keeps using ordinary zstd. See the
+[dictionary selection rules](protocol.md#dictionary-transport).
 
 ### Why do small requests never build a dictionary?
 

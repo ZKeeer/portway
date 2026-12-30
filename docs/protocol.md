@@ -46,8 +46,8 @@ uses a checksum-bearing zstd frame. Portway requires that checksum and verifies
 its result. The receiver explicitly strips the first 40 bytes before decoding;
 it does not hand the skippable dictionary header to the zstd frame decoder.
 
-The sender retains at most eight acknowledged bases and 64 MiB per route, across
-all credential contexts. Only bases from the same context qualify. Below 2 MiB,
+By default the sender retains at most eight acknowledged bases and 64 MiB per
+route, across all credential contexts. Only bases from the same context qualify. Below 2 MiB,
 the sender picks the candidate with the longest shared prefix. At 2 MiB and
 above it compares SHA-256 fingerprints of content-defined blocks throughout the
 request. It picks the base covering the most bytes, provided it covers at least
